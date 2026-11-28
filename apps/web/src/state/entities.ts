@@ -321,6 +321,29 @@ export function waitForThreadShell(ref: ScopedThreadRef, timeoutMs = 5_000): Pro
   });
 }
 
+export async function openRestoredThread(
+  ref: ScopedThreadRef,
+  open: () => Promise<void>,
+): Promise<void> {
+  const atom = environmentThreadDetails.threadAtom(ref);
+  const release = appAtomRegistry.mount(atom);
+  try {
+    const ready = await waitForAtomValue({
+      registry: appAtomRegistry,
+      atom,
+      predicate: (detail) =>
+        detail !== null &&
+        detail.projection.thread.archivedAt === null &&
+        detail.projection.thread.deletedAt === null,
+      timeoutMs: 5_000,
+    });
+    if (!ready) throw new Error("The thread was restored, but its conversation could not load.");
+    await open();
+  } finally {
+    release();
+  }
+}
+
 export function useEnvironmentSupportsServerBrowser(environmentId: EnvironmentId | null): boolean {
   const configs = useServerConfigs();
   return (

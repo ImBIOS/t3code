@@ -263,13 +263,38 @@ function threadOperationFailure(target: ScopedThreadRef) {
       );
 }
 
+export function useUnarchiveThread() {
+  const router = useRouter();
+  const unarchiveThreadMutation = useOrchestrationCommand(threadEnvironment.unarchive, {
+    reportFailure: false,
+  });
+  return async (target: ScopedThreadRef, opts: { navigate?: boolean } = {}) => {
+    ThreadUndo.invalidate("archive", scopedThreadKey(target));
+    const result = await unarchiveThreadMutation({
+      environmentId: target.environmentId,
+      input: { threadId: target.threadId },
+    });
+    if (result._tag === "Failure") {
+      return result;
+    }
+    refreshArchivedThreadsForEnvironment(target.environmentId);
+    if (opts.navigate) {
+      return settlePromise(() =>
+        router.navigate({
+          to: "/$environmentId/$threadId",
+          params: buildThreadRouteParams(target),
+        }),
+      );
+    }
+    return result;
+  };
+}
+
 export function useThreadActions() {
   const archiveThreadMutation = useOrchestrationCommand(threadEnvironment.archive, {
     reportFailure: false,
   });
-  const unarchiveThreadMutation = useOrchestrationCommand(threadEnvironment.unarchive, {
-    reportFailure: false,
-  });
+  const unarchiveThread = useUnarchiveThread();
   const deleteThreadMutation = useOrchestrationCommand(threadEnvironment.delete, {
     reportFailure: false,
   });
@@ -343,27 +368,6 @@ export function useThreadActions() {
   const getCurrentRouteThreadRef = () => {
     const currentRouteParams = router.state.matches[router.state.matches.length - 1]?.params ?? {};
     return resolveThreadRouteRef(currentRouteParams);
-  };
-
-  const unarchiveThread = async (target: ScopedThreadRef, opts: { navigate?: boolean } = {}) => {
-    ThreadUndo.invalidate("archive", scopedThreadKey(target));
-    const result = await unarchiveThreadMutation({
-      environmentId: target.environmentId,
-      input: { threadId: target.threadId },
-    });
-    if (result._tag === "Failure") {
-      return result;
-    }
-    refreshArchivedThreadsForEnvironment(target.environmentId);
-    if (opts.navigate) {
-      return settlePromise(() =>
-        router.navigate({
-          to: "/$environmentId/$threadId",
-          params: buildThreadRouteParams(target),
-        }),
-      );
-    }
-    return result;
   };
 
   const archiveThread = async (target: ScopedThreadRef, opts: { onArchived?: () => void } = {}) => {

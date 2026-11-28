@@ -322,6 +322,7 @@ export function nextShownOrder(
 export interface SettledThreadSearch {
   readonly query: string;
   readonly matches: ReadonlyArray<EnvironmentThreadSearchMatch>;
+  readonly archivedRows?: ThreadSearchResultsState["archivedRows"];
 }
 
 /**

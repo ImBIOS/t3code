@@ -222,7 +222,9 @@ Threads whose messages contain all your words appear below, under **In
 messages**, and open at the matching message. Message search needs at least
 one word of three or more letters, or two for Chinese, Japanese, and Korean.
 Once you type a query, narrow the thread results to a project or environment.
-Turn on **Include archived** to search archived threads without restoring them.
+Turn on **Include archived** to find archived titles and messages. Select an
+archived result and confirm **Restore and open** to move it out of the archive
+and open the conversation.
 If an environment is offline or its search fails, the available results stay
 visible. Use **Retry** to search an environment whose request failed again.
 In the sidebar, opening a match keeps the search open so you can check another

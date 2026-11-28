@@ -1,4 +1,8 @@
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import {
+  isAtomCommandInterrupted,
+  squashAtomCommandFailure,
+} from "@t3tools/client-runtime/state/runtime";
 import { findForMessageMatch, openThreadFindOnQuery } from "./chat/threadFindStore";
 import {
   claimThreadOpen,
@@ -19,12 +23,14 @@ import { useNavigate } from "@tanstack/react-router";
 import { MessageSquareIcon } from "lucide-react";
 import { useState } from "react";
 
+import { useUnarchiveThread } from "../hooks/useThreadActions";
+import { ensureLocalApi } from "../localApi";
 import {
   applyProviderInstanceSettings,
   deriveProviderInstanceEntries,
   type ProviderInstanceEntry,
 } from "../providerInstances";
-import { useThreadShells } from "../state/entities";
+import { openRestoredThread, useThreadShells } from "../state/entities";
 import {
   useEnvironmentProviders,
   useEnvironments,
@@ -36,7 +42,11 @@ import { threadEnvironment } from "../state/threads";
 import { useAtomCommand } from "../state/use-atom-command";
 import { buildThreadRouteParams } from "../threadRoutes";
 import { formatRelativeTimeLabel } from "../timestampFormat";
-import { buildThreadActionItems, ITEM_ICON_CLASS } from "./CommandPalette.logic";
+import {
+  buildThreadActionItems,
+  ITEM_ICON_CLASS,
+  type CommandPaletteActionItem,
+} from "./CommandPalette.logic";
 import { useEnvironmentLookups, useProjectLookups } from "./CommandPaletteLookups";
 import { ThreadCommandSubtitle } from "./ThreadCommandSubtitle";
 import {
@@ -138,13 +148,14 @@ export function useCommandPaletteThreadItems(input: {
   const messageSearch = useConnectedThreadSearch(threadSearchQuery, scope);
   const { projectByKey } = useProjectLookups();
   const visitThread = useAtomCommand(threadEnvironment.visit, { reportFailure: false });
+  const unarchiveThread = useUnarchiveThread();
   // Ranking is relative to when the palette opened, so rows do not reorder as time passes.
   const [now] = useState(() => Date.now());
 
   const { environments } = useEnvironments();
-  const threadItems = buildThreadActionItems({
-    threads: [
-      ...threads.filter(
+  const scopedThreads = new Map<string, (typeof threads)[number]>(
+    threads
+      .filter(
         (thread) =>
           (scope.environmentId === null || thread.environmentId === scope.environmentId) &&
           (scope.projectRefs === undefined ||
@@ -152,11 +163,37 @@ export function useCommandPaletteThreadItems(input: {
               (ref) =>
                 ref.environmentId === thread.environmentId && ref.projectId === thread.projectId,
             )),
-      ),
-      ...messageSearch.archivedRows.map(({ environmentId, thread }) =>
-        scopeThreadShell(environmentId, thread),
-      ),
-    ],
+      )
+      .map((thread) => [`thread:${thread.environmentId}:${thread.id}`, thread]),
+  );
+  for (const { environmentId, thread } of messageSearch.archivedRows) {
+    const value = `thread:${environmentId}:${thread.id}`;
+    if (!scopedThreads.has(value)) {
+      scopedThreads.set(value, scopeThreadShell(environmentId, thread));
+    }
+  }
+  const withArchiveRestore = (item: CommandPaletteActionItem): CommandPaletteActionItem => {
+    const archived = scopedThreads.get(item.value);
+    if (!archived?.archivedAt) return item;
+    return {
+      ...item,
+      run: async () => {
+        const confirmed = await ensureLocalApi().dialogs.confirm(
+          `Restore and open "${archived.title}"?\nThis moves the thread out of the archive.`,
+        );
+        if (!confirmed) return;
+        const threadRef = scopeThreadRef(archived.environmentId, archived.id);
+        const result = await unarchiveThread(threadRef);
+        if (result._tag === "Success") {
+          await openRestoredThread(threadRef, item.run);
+        } else if (!isAtomCommandInterrupted(result)) {
+          throw squashAtomCommandFailure(result);
+        }
+      },
+    };
+  };
+  const threadItems = buildThreadActionItems({
+    threads: [...scopedThreads.values()],
     includeArchived: scope.includeArchived,
     ...(environments.length > 1
       ? {
@@ -294,8 +331,8 @@ export function useCommandPaletteThreadItems(input: {
     .flatMap((value) => messageItemByValue.get(value) ?? []);
 
   return {
-    threadItems,
-    threadMessageItems,
+    threadItems: threadItems.map(withArchiveRestore),
+    threadMessageItems: threadMessageItems.map(withArchiveRestore),
     now,
     isSearchPending: messageSearch.isPending,
     offlineLabels: messageSearch.offlineLabels,
