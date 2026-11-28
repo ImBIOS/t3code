@@ -50,10 +50,13 @@ const EMPTY_PROJECT_ENTRIES: ReadonlyArray<ProjectEntry> = [];
 const EMPTY_CONTENT_MATCHES: ReadonlyArray<ProjectContentMatch> = [];
 const INITIAL_BRANCH_CURSORS = [undefined] as const;
 const EMPTY_THREAD_SEARCH_MATCHES: ReadonlyArray<EnvironmentThreadSearchMatch> = Object.freeze([]);
+const EMPTY_ARCHIVED_SEARCH_ROWS: ThreadSearchResultsState["archivedRows"] = [];
 const EMPTY_THREAD_SEARCH_ATOM = Atom.make<ThreadSearchResultsState>({
   matches: EMPTY_THREAD_SEARCH_MATCHES,
   isLoading: false,
   rows: [],
+  failures: [],
+  archivedRows: EMPTY_ARCHIVED_SEARCH_ROWS,
 }).pipe(Atom.withLabel("web:thread-search:empty"));
 
 const olderSettledBeforeAtom = Atom.family((environmentId: EnvironmentId) =>
@@ -107,6 +110,9 @@ export function useThreadSearch(
   readonly matches: ReadonlyArray<EnvironmentThreadSearchMatch>;
   readonly query: string;
   readonly isPending: boolean;
+  readonly failedEnvironmentIds: ReadonlyArray<EnvironmentId>;
+  readonly archivedRows: ThreadSearchResultsState["archivedRows"];
+  readonly retry: () => void;
 } {
   // A pasted wall of text searches by its start rather than failing the request.
   const normalizedQuery = query.trim().slice(0, THREAD_SEARCH_QUERY_MAX_LENGTH).trim();
@@ -116,7 +122,8 @@ export function useThreadSearch(
   const canSearch =
     environmentIds.length > 0 &&
     ((scope.titlesOnly !== true && messageSearchTokens(normalizedQuery).long.length > 0) ||
-      (anyOlderSettled && normalizedQuery.length >= 2));
+      ((anyOlderSettled || (scope.archivedEnvironmentIds?.length ?? 0) > 0) &&
+        normalizedQuery.length >= 2));
   const settledQuery = canSearch && normalizedQuery === debouncedQuery ? debouncedQuery : null;
   const searchKeyOf = (searchQuery: string) =>
     makeThreadSearchKey(environmentIds, searchQuery, scope);
@@ -129,14 +136,27 @@ export function useThreadSearch(
   // callers keep shown rows in place with `nextShownOrder`.
   const ready =
     settledQuery !== null &&
-    (!result.isLoading || result.matches.length > 0 || result.rows.length > 0)
-      ? { query: settledQuery, matches: result.matches }
+    (!result.isLoading ||
+      result.matches.length > 0 ||
+      result.rows.length > 0 ||
+      result.archivedRows.length > 0)
+      ? { query: settledQuery, matches: result.matches, archivedRows: result.archivedRows }
       : null;
   // Kept from earlier renders: React's pattern for information from previous renders.
-  const [previous, setPrevious] = useState<SettledThreadSearch | null>(null);
-  if (ready !== null && previous?.matches !== ready.matches) setPrevious(ready);
+  const scopeKey = searchKeyOf("");
+  const [previous, setPrevious] = useState<(SettledThreadSearch & { scopeKey: string }) | null>(
+    null,
+  );
+  if (
+    ready !== null &&
+    (previous?.matches !== ready.matches ||
+      previous.archivedRows !== ready.archivedRows ||
+      previous.scopeKey !== scopeKey)
+  ) {
+    setPrevious({ ...ready, scopeKey });
+  }
   const visible = canSearch
-    ? visibleThreadSearch(normalizedQuery, ready, previous)
+    ? visibleThreadSearch(normalizedQuery, ready, previous?.scopeKey === scopeKey ? previous : null)
     : { query: "", matches: EMPTY_THREAD_SEARCH_MATCHES };
   // The shown results' rows stay mounted until newer results replace them.
   const shownKey = visible.query === "" ? null : searchKeyOf(visible.query);
@@ -160,6 +180,17 @@ export function useThreadSearch(
     matches: visible.matches,
     query: visible.query,
     isPending,
+    failedEnvironmentIds: result.failures.map(({ environmentId }) => environmentId),
+    archivedRows: visible.archivedRows ?? EMPTY_ARCHIVED_SEARCH_ROWS,
+    retry: () => {
+      for (const { environmentId, input } of result.failures) {
+        if (input.olderSettledBefore === undefined) {
+          appAtomRegistry.refresh(orchestrationEnvironment.threadSearch({ environmentId, input }));
+        } else {
+          olderSettledThreads.retrySearch(appAtomRegistry, environmentId, input);
+        }
+      }
+    },
   };
 }
 

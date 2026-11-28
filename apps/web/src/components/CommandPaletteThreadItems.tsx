@@ -1,4 +1,8 @@
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import {
+  isAtomCommandInterrupted,
+  squashAtomCommandFailure,
+} from "@t3tools/client-runtime/state/runtime";
 import { findForMessageMatch, openThreadFindOnQuery } from "./chat/threadFindStore";
 import {
   claimThreadOpen,
@@ -12,18 +16,21 @@ import {
   pickedQuery,
   rankMessageMatches,
 } from "@t3tools/shared/paletteSearch";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { scopeThreadShell } from "@t3tools/client-runtime/state/models";
+import type { EnvironmentId, ScopedProjectRef, ThreadId } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigate } from "@tanstack/react-router";
 import { MessageSquareIcon } from "lucide-react";
 import { useState } from "react";
 
+import { useUnarchiveThread } from "../hooks/useThreadActions";
+import { ensureLocalApi } from "../localApi";
 import {
   applyProviderInstanceSettings,
   deriveProviderInstanceEntries,
   type ProviderInstanceEntry,
 } from "../providerInstances";
-import { useThreadShells } from "../state/entities";
+import { openRestoredThread, useThreadShells } from "../state/entities";
 import {
   useEnvironmentProviders,
   useEnvironments,
@@ -35,7 +42,11 @@ import { threadEnvironment } from "../state/threads";
 import { useAtomCommand } from "../state/use-atom-command";
 import { buildThreadRouteParams } from "../threadRoutes";
 import { formatRelativeTimeLabel } from "../timestampFormat";
-import { buildThreadActionItems, ITEM_ICON_CLASS } from "./CommandPalette.logic";
+import {
+  buildThreadActionItems,
+  ITEM_ICON_CLASS,
+  type CommandPaletteActionItem,
+} from "./CommandPalette.logic";
 import { useEnvironmentLookups, useProjectLookups } from "./CommandPaletteLookups";
 import { ThreadCommandSubtitle } from "./ThreadCommandSubtitle";
 import {
@@ -66,12 +77,23 @@ function useProviderEntryByEnvironmentAndInstanceId() {
   );
 }
 
-function useConnectedThreadSearch(query: string) {
+type PaletteThreadScope = {
+  readonly environmentId: EnvironmentId | null;
+  readonly projectRefs: ReadonlyArray<ScopedProjectRef> | undefined;
+  readonly includeArchived: boolean;
+};
+
+function useConnectedThreadSearch(query: string, scope: PaletteThreadScope) {
   const { environments } = useEnvironments();
   const { projectEnvironmentLocationById } = useEnvironmentLookups();
-  const environmentIds: ReadonlyArray<EnvironmentId> = environments
-    .filter((environment) => environment.connection.phase === "connected")
-    .map((environment) => environment.environmentId);
+  const inScope = environments.filter(
+    ({ environmentId }) =>
+      (scope.environmentId === null || scope.environmentId === environmentId) &&
+      (scope.projectRefs === undefined ||
+        scope.projectRefs.some((ref) => ref.environmentId === environmentId)),
+  );
+  const connected = inScope.filter((environment) => environment.connection.phase === "connected");
+  const environmentIds = connected.map((environment) => environment.environmentId);
   // The palette matches environment names when there are several; older rows must match the same.
   const environmentLabels =
     environments.length > 1
@@ -82,11 +104,31 @@ function useConnectedThreadSearch(query: string) {
           }),
         )
       : undefined;
-  return useThreadSearch(
-    environmentIds,
-    query,
-    environmentLabels === undefined ? {} : { environmentLabels },
-  );
+  const archivedEnvironmentIds = scope.includeArchived
+    ? connected.flatMap(({ environmentId, serverConfig }) =>
+        serverConfig?.environment.capabilities.threadSearchArchives === true ? [environmentId] : [],
+      )
+    : undefined;
+  const result = useThreadSearch(environmentIds, query, {
+    ...(environmentLabels === undefined ? {} : { environmentLabels }),
+    ...(scope.projectRefs === undefined ? {} : { projectRefs: scope.projectRefs }),
+    ...(archivedEnvironmentIds === undefined ? {} : { archivedEnvironmentIds }),
+  });
+  return {
+    ...result,
+    offlineLabels: inScope
+      .filter((environment) => environment.connection.phase !== "connected")
+      .map((environment) => environment.label),
+    failedLabels: connected
+      .filter((environment) => result.failedEnvironmentIds.includes(environment.environmentId))
+      .map((environment) => environment.label),
+    archiveUnavailableLabels:
+      archivedEnvironmentIds === undefined
+        ? []
+        : connected
+            .filter((environment) => !archivedEnvironmentIds.includes(environment.environmentId))
+            .map((environment) => environment.label),
+  };
 }
 
 /**
@@ -96,21 +138,63 @@ function useConnectedThreadSearch(query: string) {
 export function useCommandPaletteThreadItems(input: {
   readonly activeThread: { readonly environmentId: EnvironmentId; readonly id: ThreadId } | null;
   readonly threadSearchQuery: string;
+  readonly scope: PaletteThreadScope;
 }) {
-  const { activeThread, threadSearchQuery } = input;
+  const { activeThread, threadSearchQuery, scope } = input;
   const navigate = useNavigate();
   const threads = useThreadShells();
   const { projectEnvironmentLocationById } = useEnvironmentLookups();
   const providerEntryByEnvironmentAndInstanceId = useProviderEntryByEnvironmentAndInstanceId();
-  const messageSearch = useConnectedThreadSearch(threadSearchQuery);
+  const messageSearch = useConnectedThreadSearch(threadSearchQuery, scope);
   const { projectByKey } = useProjectLookups();
   const visitThread = useAtomCommand(threadEnvironment.visit, { reportFailure: false });
+  const unarchiveThread = useUnarchiveThread();
   // Ranking is relative to when the palette opened, so rows do not reorder as time passes.
   const [now] = useState(() => Date.now());
 
   const { environments } = useEnvironments();
+  const scopedThreads = new Map<string, (typeof threads)[number]>(
+    threads
+      .filter(
+        (thread) =>
+          (scope.environmentId === null || thread.environmentId === scope.environmentId) &&
+          (scope.projectRefs === undefined ||
+            scope.projectRefs.some(
+              (ref) =>
+                ref.environmentId === thread.environmentId && ref.projectId === thread.projectId,
+            )),
+      )
+      .map((thread) => [`thread:${thread.environmentId}:${thread.id}`, thread]),
+  );
+  for (const { environmentId, thread } of messageSearch.archivedRows) {
+    const value = `thread:${environmentId}:${thread.id}`;
+    if (!scopedThreads.has(value)) {
+      scopedThreads.set(value, scopeThreadShell(environmentId, thread));
+    }
+  }
+  const withArchiveRestore = (item: CommandPaletteActionItem): CommandPaletteActionItem => {
+    const archived = scopedThreads.get(item.value);
+    if (!archived?.archivedAt) return item;
+    return {
+      ...item,
+      run: async () => {
+        const confirmed = await ensureLocalApi().dialogs.confirm(
+          `Restore and open "${archived.title}"?\nThis moves the thread out of the archive.`,
+        );
+        if (!confirmed) return;
+        const threadRef = scopeThreadRef(archived.environmentId, archived.id);
+        const result = await unarchiveThread(threadRef);
+        if (result._tag === "Success") {
+          await openRestoredThread(threadRef, item.run);
+        } else if (!isAtomCommandInterrupted(result)) {
+          throw squashAtomCommandFailure(result);
+        }
+      },
+    };
+  };
   const threadItems = buildThreadActionItems({
-    threads,
+    threads: [...scopedThreads.values()],
+    includeArchived: scope.includeArchived,
     ...(environments.length > 1
       ? {
           environmentLabelOf: (thread: (typeof threads)[number]) =>
@@ -128,7 +212,11 @@ export function useCommandPaletteThreadItems(input: {
           query={threadSearchQuery}
           settled={thread.settledOverride === "settled"}
         />
-        <ThreadRowTrailingStatus thread={thread} />
+        {thread.archivedAt === null ? (
+          <ThreadRowTrailingStatus thread={thread} />
+        ) : (
+          <span className="text-muted-foreground text-xs">Archived</span>
+        )}
       </>
     ),
     renderDescription: (thread, { projectTitle }) => {
@@ -243,9 +331,13 @@ export function useCommandPaletteThreadItems(input: {
     .flatMap((value) => messageItemByValue.get(value) ?? []);
 
   return {
-    threadItems,
-    threadMessageItems,
+    threadItems: threadItems.map(withArchiveRestore),
+    threadMessageItems: threadMessageItems.map(withArchiveRestore),
     now,
     isSearchPending: messageSearch.isPending,
+    offlineLabels: messageSearch.offlineLabels,
+    failedLabels: messageSearch.failedLabels,
+    archiveUnavailableLabels: messageSearch.archiveUnavailableLabels,
+    retrySearch: messageSearch.retry,
   };
 }

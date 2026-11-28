@@ -1,11 +1,31 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
+import "../index.css";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { EnvironmentId } from "@t3tools/contracts";
+import type { ThreadSearchScope } from "@t3tools/client-runtime/state/thread-search";
 import { act, render } from "../../test/render";
 import { CommandPalette } from "./CommandPalette";
+import { ConfirmDialogHost } from "./ConfirmDialogHost";
 import { openCommandPalette } from "../commandPaletteBus";
 import { primaryServerKeybindingsAtom } from "../state/server";
+import { makeThreadProjectionFixture } from "../test-fixtures";
+
+const fixture = vi.hoisted(() => ({
+  supportsArchiveSearch: false,
+  unarchiveThread: vi.fn(async () => ({ _tag: "Success" as const, value: undefined })),
+}));
+
+function setup(supportsArchiveSearch = false) {
+  fixture.supportsArchiveSearch = supportsArchiveSearch;
+  fixture.unarchiveThread.mockClear();
+}
+
+vi.mock("../hooks/useThreadActions", async (original) => ({
+  ...(await original<typeof import("../hooks/useThreadActions")>()),
+  useUnarchiveThread: () => fixture.unarchiveThread,
+}));
 
 vi.mock("@effect/atom-react", async (original) => ({
   ...(await original<typeof import("@effect/atom-react")>()),
@@ -43,6 +63,10 @@ vi.mock("../state/use-atom-command", () => ({
 vi.mock("../state/use-atom-query-runner", () => ({
   useAtomQueryRunner: () => async () => ({ _tag: "Success", value: undefined }),
 }));
+vi.mock("../state/pullRequests", async (original) => ({
+  ...(await original<typeof import("../state/pullRequests")>()),
+  useSharedPullRequestSummary: () => null,
+}));
 vi.mock("../state/environments", async (original) => ({
   ...(await original<typeof import("../state/environments")>()),
   useEnvironments: () => ({
@@ -53,9 +77,22 @@ vi.mock("../state/environments", async (original) => ({
         connection: { phase: "connected" },
         entry: { target: { _tag: "PrimaryConnectionTarget" } },
         serverConfig: {
-          environment: { platform: { os: "linux" }, capabilities: { projectCloneTracking: true } },
+          environment: {
+            platform: { os: "linux" },
+            capabilities: {
+              projectCloneTracking: true,
+              threadSearchArchives: fixture.supportsArchiveSearch,
+            },
+          },
           settings: { addProjectBaseDirectory: "/workspace/" },
         },
+      },
+      {
+        environmentId: "remote",
+        label: "Build host",
+        connection: { phase: "disconnected" },
+        entry: { target: { _tag: "RemoteConnectionTarget" } },
+        serverConfig: null,
       },
     ],
   }),
@@ -68,14 +105,43 @@ vi.mock("../state/entities", async (original) => ({
   useThreadShells: () => [],
   useServerConfigs: () => new Map(),
   waitForProject: async () => undefined,
+  openRestoredThread: (_: unknown, open: () => Promise<void>) => open(),
 }));
 vi.mock("../state/queries", async (original) => ({
   ...(await original<typeof import("../state/queries")>()),
-  useThreadSearch: (_environmentIds: unknown, query: string) => ({
-    matches: [],
-    query,
-    isPending: false,
-  }),
+  useThreadSearch: (_environmentIds: unknown, query: string, scope: ThreadSearchScope) => {
+    const localId = EnvironmentId.make("local");
+    const { thread } = makeThreadProjectionFixture();
+    return {
+      matches: [],
+      query,
+      isPending: false,
+      failedEnvironmentIds: [],
+      archivedRows:
+        query === "Old migration" && scope.archivedEnvironmentIds?.includes(localId)
+          ? [
+              {
+                environmentId: localId,
+                thread: {
+                  ...thread,
+                  title: "Old migration",
+                  archivedAt: thread.createdAt,
+                  latestRunId: null,
+                  activeRunId: null,
+                  status: "idle",
+                  pendingRuntimeRequest: null,
+                  latestVisibleMessage: null,
+                  latestUserMessageAt: null,
+                  hasActionableProposedPlan: false,
+                  itemCount: 0,
+                  visibleItemCount: 0,
+                },
+              },
+            ]
+          : [],
+      retry: () => {},
+    };
+  },
 }));
 vi.mock("../state/session", async (original) => ({
   ...(await original<typeof import("../state/session")>()),
@@ -100,6 +166,7 @@ describe.each(["repository", "folder", "destination"] as const)("add-project %s"
     { isComposing: true, keyCode: 13 },
     { isComposing: false, keyCode: 229 },
   ])("keeps Enter in the input during composition: %j", async (composition) => {
+    setup();
     await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
     await act(() => openCommandPalette({ open: "add-project" }));
     await page.getByText(step === "folder" ? "Local folder" : "Git URL", { exact: true }).click();
@@ -128,3 +195,53 @@ describe.each(["repository", "folder", "destination"] as const)("add-project %s"
     }
   });
 });
+
+it("narrows search coverage and reports an unavailable archive search", async () => {
+  setup();
+  await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+  await act(() => openCommandPalette());
+  const query = page.getByRole("combobox").first();
+  await query.fill("billing");
+  await expect.element(page.getByText("Offline · Build host")).toBeVisible();
+  await page.getByRole("combobox", { name: "Search environments" }).click();
+  await page.getByRole("option", { name: "Local" }).click();
+  await expect.element(page.getByText("Offline · Build host")).not.toBeInTheDocument();
+  await page.getByRole("checkbox", { name: "Include archived" }).click();
+  await expect.element(page.getByText("Archive search unavailable · Local")).toBeVisible();
+  await expect.element(query).toHaveValue("billing");
+  await query.fill(">billing");
+  await expect
+    .element(page.getByRole("checkbox", { name: "Include archived" }))
+    .not.toBeInTheDocument();
+});
+
+it.each(["Cancel", "Confirm"] as const)(
+  "handles %s when opening an archived result",
+  async (action) => {
+    setup(true);
+    await using screen = await render(
+      <>
+        <CommandPalette>{null}</CommandPalette>
+        <ConfirmDialogHost />
+      </>,
+    );
+    await act(() => openCommandPalette());
+    await page.getByRole("combobox").first().fill("Old migration");
+    await page.getByRole("checkbox", { name: "Include archived" }).click();
+    await page.getByRole("option", { name: /Old migration/ }).click();
+    await page.getByRole("button", { name: action, exact: true }).click();
+    await expect.element(page.getByRole("alertdialog")).not.toBeInTheDocument();
+    if (action === "Cancel") {
+      expect(fixture.unarchiveThread).not.toHaveBeenCalled();
+      expect(screen.router?.state.location.pathname).toBe("/");
+      return;
+    }
+    await vi.waitFor(() =>
+      expect(screen.router?.state.location.pathname).toBe("/local/thread-test"),
+    );
+    expect(fixture.unarchiveThread).toHaveBeenCalledExactlyOnceWith({
+      environmentId: "local",
+      threadId: "thread-test",
+    });
+  },
+);
